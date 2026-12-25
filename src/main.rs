@@ -1,8 +1,10 @@
 //! gaming_tc_daemon: otomatis terapkan traffic control saat game berjalan.
 //! Polling ps -A untuk deteksi proses game, terapkan/hapus aturan tc.
+//! Update module.prop agar status terlihat real-time di Magisk Manager.
 
 use std::fs;
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -10,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const CONF: &str = "/data/adb/gaming_tc.conf";
 const STATUS: &str = "/data/adb/gaming_tc.status";
 const LOG: &str = "/data/adb/gaming_tc.log";
+const DEFAULT_MODDIR: &str = "/data/adb/modules/gaming_tc_daemon";
 
 struct Config {
     enabled: bool,
@@ -86,7 +89,7 @@ fn now() -> String {
 
 fn log(msg: &str) {
     let line = format!("[{}] {}\n", now(), msg);
-    let mut f = fs::OpenOptions::new()
+    let f = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(LOG)
@@ -97,8 +100,26 @@ fn log(msg: &str) {
     eprintln!("{}", line.trim());
 }
 
-fn report(line: &str) {
+/// Tulis status ke file + update module.prop agar terlihat di Magisk Manager
+fn report(moddir: &PathBuf, line: &str) {
     let _ = fs::write(STATUS, line);
+
+    let prop_path = moddir.join("module.prop");
+    if let Ok(old) = fs::read_to_string(&prop_path) {
+        let new: String = old
+            .lines()
+            .map(|l| {
+                if l.starts_with("description=") {
+                    format!("description={}\n", line)
+                } else {
+                    format!("{}\n", l)
+                }
+            })
+            .collect();
+        if new != old {
+            let _ = fs::write(&prop_path, new);
+        }
+    }
 }
 
 fn su(args: &str) -> std::io::Result<std::process::Output> {
@@ -107,9 +128,7 @@ fn su(args: &str) -> std::io::Result<std::process::Output> {
 
 fn apply_tc(iface: &str, subnets: &[String]) -> std::io::Result<()> {
     su(&format!("tc qdisc del dev {iface} root 2>/dev/null"))?;
-    su(&format!(
-        "tc qdisc add dev {iface} root handle 1: htb default 30"
-    ))?;
+    su(&format!("tc qdisc add dev {iface} root handle 1: htb default 30"))?;
     su(&format!(
         "tc class add dev {iface} parent 1: classid 1:10 htb rate 5mbit ceil 5mbit prio 0"
     ))?;
@@ -149,18 +168,19 @@ fn is_game_running(packages: &[String]) -> Option<String> {
 
 fn main() {
     let arg = std::env::args().nth(1).unwrap_or_default();
+    let moddir = PathBuf::from(DEFAULT_MODDIR);
 
     if arg == "reset" {
         let cfg = Config::load();
         let _ = remove_tc(&cfg.interface);
-        let _ = fs::write(STATUS, "Reset");
+        report(&moddir, "Reset");
         println!("TC rules removed");
         return;
     }
 
     let mut cfg = Config::load();
     log("Daemon started");
-    report("Waiting");
+    report(&moddir, "[Waiting] belum berjalan");
 
     // Hapus aturan lama jika ada
     let _ = remove_tc(&cfg.interface);
@@ -175,7 +195,7 @@ fn main() {
             if is_tc_applied(&cfg.interface) {
                 let _ = remove_tc(&cfg.interface);
                 log("Disabled — TC removed");
-                report("Disabled");
+                report(&moddir, "[Disabled] dimatikan");
             }
             last_game = None;
             sleep(Duration::from_secs(cfg.interval));
@@ -191,11 +211,11 @@ fn main() {
                     match apply_tc(&cfg.interface, &cfg.subnets) {
                         Ok(_) => {
                             log("TC applied");
-                            report(&format!("Active: {}", game));
+                            report(&moddir, &format!("[Active] {}", game));
                         }
                         Err(e) => {
                             log(&format!("TC apply failed: {}", e));
-                            report(&format!("Error: {}", e));
+                            report(&moddir, &format!("[Error] {}", e));
                         }
                     }
                 }
@@ -206,12 +226,13 @@ fn main() {
                 if is_tc_applied(&cfg.interface) {
                     let _ = remove_tc(&cfg.interface);
                     log("TC removed");
-                    report("Inactive");
+                    report(&moddir, "[Inactive] tidak ada game");
                 }
                 last_game = None;
             }
             (Some(g1), Some(g2)) if g1 != g2 => {
                 log(&format!("Game switch: {} -> {}", g2, g1));
+                report(&moddir, &format!("[Active] {}", g1));
                 last_game = current;
             }
             _ => {}
