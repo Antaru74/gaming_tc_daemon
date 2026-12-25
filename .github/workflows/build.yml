@@ -1,0 +1,103 @@
+name: build-module
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Kompilasi untuk Android arm64
+        run: |
+          rustup target add aarch64-linux-android
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android30-clang"
+          cargo build --release --target aarch64-linux-android
+
+      - name: Rakit module
+        run: |
+          mkdir -p module/bin module/META-INF/com/google/android
+          cp target/aarch64-linux-android/release/gaming_tc_daemon module/bin/
+
+          cat > module/module.prop <<'EOF'
+          id=gaming_tc_daemon
+          name=Gaming Traffic Control Daemon
+          version=v0.1.${{ github.run_number }}
+          versionCode=${{ github.run_number }}
+          author=local
+          description=[Waiting] belum berjalan
+          EOF
+
+          cat > module/customize.sh <<'EOF'
+          [ "$ARCH" = arm64 ] || abort "! Hanya untuk arm64"
+          set_perm "$MODPATH/bin/gaming_tc_daemon" 0 0 0755
+          CONF=/data/adb/gaming_tc.conf
+          if [ ! -f "$CONF" ]; then
+          cat > "$CONF" <<CFG
+          # gaming_tc_daemon configuration
+          # enabled: 1 = on, 0 = off
+          # interface: wlan0 (WiFi) atau rmnet_data0 (seluler)
+          # interval: polling detik (1-60)
+          # packages: daftar package name game (dipisah koma)
+          # subnets: subnet server game (dipisah koma)
+          enabled=1
+          interface=wlan0
+          interval=3
+          packages=com.tencent.ig,com.riotgames.league.wildrift,com.levelinfinite.hokglobal,com.tongyi.intl,com.pubg.imobile,com.mobile.legends
+          subnets=47.246.0.0/16,8.219.0.0/16,8.222.0.0/16,140.205.0.0/16,174.138.0.0/16,185.151.0.0/16
+          CFG
+          fi
+          EOF
+
+          cat > module/service.sh <<'EOF'
+          #!/system/bin/sh
+          MODDIR=${0%/*}
+          until [ "$(getprop sys.boot_completed)" = 1 ]; do sleep 5; done
+          "$MODDIR/bin/gaming_tc_daemon" >/dev/null 2>&1 &
+          EOF
+
+          cat > module/action.sh <<'EOF'
+          #!/system/bin/sh
+          CONF=/data/adb/gaming_tc.conf
+          echo "Status sebelumnya:"
+          cat /data/adb/gaming_tc.status 2>/dev/null
+          echo
+          if grep -q '^enabled=0' "$CONF"; then
+            sed -i 's/^enabled=.*/enabled=1/' "$CONF"
+            echo "Diaktifkan. Berlaku pada polling berikutnya."
+          else
+            sed -i 's/^enabled=.*/enabled=0/' "$CONF"
+            /system/bin/su -c "/data/adb/modules/gaming_tc_daemon/bin/gaming_tc_daemon reset"
+            echo "Dimatikan. TC rules dihapus."
+          fi
+          EOF
+
+          cat > module/uninstall.sh <<'EOF'
+          #!/system/bin/sh
+          rm -f /data/adb/gaming_tc.conf /data/adb/gaming_tc.status /data/adb/gaming_tc.log
+          EOF
+
+          # hanya dipakai Magisk; KernelSU dan APatch mengabaikannya
+          cat > module/META-INF/com/google/android/update-binary <<'EOF'
+          #!/sbin/sh
+          umask 022
+          ui_print() { echo "$1"; }
+          OUTFD=$2
+          ZIPFILE=$3
+          [ -f /data/adb/magisk/util_functions.sh ] || { ui_print "! Install lewat aplikasi root manager"; exit 1; }
+          . /data/adb/magisk/util_functions.sh
+          install_module
+          exit 0
+          EOF
+          echo '#MAGISK' > module/META-INF/com/google/android/updater-script
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gaming-tc-daemon-module
+          path: module/
+          if-no-files-found: error
